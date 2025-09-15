@@ -1116,7 +1116,7 @@ static void copied_context_tear_down(struct intel_iommu *iommu,
 	context_clear_present(context);
 	__iommu_flush_cache(iommu, context, sizeof(*context));
 
-	if (did_old < iommu->max_domain_id) {
+	if (did_old < READ_ONCE(iommu->max_domain_id)) {
 		iommu->flush.flush_context(iommu, did_old,
 					   PCI_DEVID(bus, devfn),
 					   DMA_CCMD_MASK_NOBIT,
@@ -2563,7 +2563,7 @@ static ssize_t domains_supported_show(struct device *dev,
 				      struct device_attribute *attr, char *buf)
 {
 	struct intel_iommu *iommu = dev_to_intel_iommu(dev);
-	return sysfs_emit(buf, "%ld\n", iommu->max_domain_id);
+	return sysfs_emit(buf, "%ld\n", READ_ONCE(iommu->max_domain_id));
 }
 static DEVICE_ATTR_RO(domains_supported);
 
@@ -2571,10 +2571,11 @@ static ssize_t domains_used_show(struct device *dev,
 				 struct device_attribute *attr, char *buf)
 {
 	struct intel_iommu *iommu = dev_to_intel_iommu(dev);
+	unsigned long max_did = READ_ONCE(iommu->max_domain_id);
 	unsigned int count = 0;
 	int id;
 
-	for (id = 0; id < iommu->max_domain_id; id++)
+	for (id = 0; id < max_did; id++)
 		if (ida_exists(&iommu->domain_ida, id))
 			count++;
 
