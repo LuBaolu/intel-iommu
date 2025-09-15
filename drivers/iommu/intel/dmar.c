@@ -431,6 +431,7 @@ static int dmar_parse_one_drhd(struct acpi_dmar_header *header, void *arg)
 	/* The size of the register set is 2 ^ N 4 KB pages. */
 	dmaru->reg_size = 1UL << (drhd->size + 12);
 	dmaru->include_all = drhd->flags & 0x1; /* BIT0: INCLUDE_ALL */
+	mutex_init(&dmaru->tdx_lock);
 	dmaru->devices = dmar_alloc_dev_scope((void *)(drhd + 1),
 					      ((void *)drhd) + drhd->header.length,
 					      &dmaru->devices_cnt);
@@ -910,6 +911,12 @@ dmar_validate_one_drhd(struct acpi_dmar_header *entry, void *arg)
 	if (cap == (uint64_t)-1 && ecap == (uint64_t)-1) {
 		warn_invalid_dmar(drhd->address, " returns all ones");
 		return -EINVAL;
+	}
+
+	if (arg && ecap_tdxcs(ecap)) {
+		pr_info("DRHD %llx: hotplug IOMMU with TDXC capability is not supported\n",
+			drhd->address);
+		return -EOPNOTSUPP;
 	}
 
 	return 0;
@@ -2337,6 +2344,10 @@ static int dmar_hp_remove_drhd(struct acpi_dmar_header *header, void *arg)
 	if (!dmaru)
 		return 0;
 
+	/* Only hot-added units can be removed, and TDXCS hot-add is rejected. */
+	if (WARN_ON(ecap_tdxcs(dmaru->iommu->ecap)))
+		return -EOPNOTSUPP;
+
 	/*
 	 * All PCI devices managed by this unit should have been destroyed.
 	 */
@@ -2518,3 +2529,131 @@ bool dmar_platform_optin(void)
 	return ret;
 }
 EXPORT_SYMBOL_GPL(dmar_platform_optin);
+
+/*
+ * When the IOMMU runs in TDX mode, the TDX module owns the MSB-tagged
+ * half of the domain ID space. Confine the host to the lower half,
+ * failing if any upper-half DID is already in use.
+ */
+static int dmar_tdx_reserve_did(struct intel_iommu *iommu)
+{
+	unsigned long ndoms = cap_ndoms(iommu->cap);
+
+	guard(mutex)(&iommu->did_lock);
+	if (ida_find_first_range(&iommu->domain_ida, ndoms >> 1, ndoms - 1) >= 0)
+		return -EBUSY;
+
+	WRITE_ONCE(iommu->max_domain_id, ndoms >> 1);
+	return 0;
+}
+
+static void dmar_tdx_unreserve_did(struct intel_iommu *iommu)
+{
+	guard(mutex)(&iommu->did_lock);
+	WRITE_ONCE(iommu->max_domain_id, cap_ndoms(iommu->cap));
+}
+
+static void dmar_tdx_set_acquired(struct intel_iommu *iommu, bool acquired)
+{
+	guard(raw_spinlock_irqsave)(&iommu->register_lock);
+	iommu->tdx_acquired = acquired;
+}
+
+static struct dmar_drhd_unit *dmar_tdx_find_drhd(struct pci_dev *pdev)
+{
+	struct dmar_drhd_unit *drhd;
+
+	if (!intel_iommu_enabled)
+		return ERR_PTR(-EOPNOTSUPP);
+
+	guard(rwsem_read)(&dmar_global_lock);
+
+	drhd = dmar_find_matched_drhd_unit(pdev);
+	if (!drhd || drhd->ignored || !drhd->iommu)
+		return ERR_PTR(-ENODEV);
+
+	if (!ecap_tdxcs(drhd->iommu->ecap))
+		return ERR_PTR(-EOPNOTSUPP);
+
+	return drhd;
+}
+
+/*
+ * dmar_tdx_get_params() - Get the IOMMU information for a device
+ * @pdev: PCI device that will use trusted DMA
+ * @params: Filled in on success
+ *
+ * Look up the IOMMU that translates @pdev and return what tdx-host needs
+ * to issue TDH.IOMMU.SETUP and TDH.IOMMU.CLEAR on it. This only reads
+ * information and doesn't change any state. Devices behind the same
+ * IOMMU get the same @params->reg_base_addr.
+ *
+ * Return 0 on success and error code on failure.
+ */
+int dmar_tdx_get_params(struct pci_dev *pdev, struct dmar_tdx_params *params)
+{
+	struct dmar_drhd_unit *drhd = dmar_tdx_find_drhd(pdev);
+
+	if (IS_ERR(drhd))
+		return PTR_ERR(drhd);
+
+	params->reg_base_addr = drhd->reg_base_addr;
+	params->node = drhd->iommu->node;
+	params->private = drhd;
+
+	return 0;
+}
+EXPORT_SYMBOL_FOR_MODULES(dmar_tdx_get_params, "tdx-host");
+
+/*
+ * dmar_tdx_acquire() - Acquire an IOMMU for TDX mode
+ * @params: Parameters returned by dmar_tdx_get_params() for the IOMMU
+ *
+ * Call this right before issuing TDH.IOMMU.SETUP to put the IOMMU into
+ * the TDX mode.
+ *
+ * Return: 0 on success and error code on failure.
+ */
+int dmar_tdx_acquire(const struct dmar_tdx_params *params)
+{
+	struct dmar_drhd_unit *drhd = params->private;
+	struct intel_iommu *iommu = drhd->iommu;
+	int ret;
+
+	guard(mutex)(&drhd->tdx_lock);
+	if (iommu->tdx_acquired)
+		return -EBUSY;
+
+	if (!(iommu->gcmd & DMA_GCMD_TE) || !iommu->qi || !sm_supported(iommu))
+		return -EINVAL;
+
+	ret = dmar_tdx_reserve_did(iommu);
+	if (ret)
+		return ret;
+
+	dmar_tdx_set_acquired(iommu, true);
+
+	return 0;
+}
+EXPORT_SYMBOL_FOR_MODULES(dmar_tdx_acquire, "tdx-host");
+
+/*
+ * dmar_tdx_release() - Release an IOMMU acquired for TDX mode
+ * @params: Parameters passed to dmar_tdx_acquire()
+ *
+ * Call this right after issuing TDH.IOMMU.CLEAR to move the IOMMU out
+ * of TDX mode.
+ */
+void dmar_tdx_release(const struct dmar_tdx_params *params)
+{
+	struct dmar_drhd_unit *drhd = params->private;
+	struct intel_iommu *iommu = drhd->iommu;
+
+	guard(mutex)(&drhd->tdx_lock);
+	if (WARN_ON(!iommu->tdx_acquired))
+		return;
+
+	dmar_tdx_set_acquired(iommu, false);
+	dmar_tdx_unreserve_did(iommu);
+}
+EXPORT_SYMBOL_FOR_MODULES(dmar_tdx_release, "tdx-host");
