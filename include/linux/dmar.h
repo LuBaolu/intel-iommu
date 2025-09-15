@@ -47,8 +47,27 @@ struct dmar_drhd_unit {
 	u8	ignored:1; 		/* ignore drhd		*/
 	u8	include_all:1;
 	u8	gfx_dedicated:1;	/* graphic dedicated	*/
+	struct mutex tdx_lock;		/* serializes acquire/release */
 	struct intel_iommu *iommu;
 };
+
+/*
+ * struct dmar_tdx_params - IOMMU information for driving TDH.IOMMU.*
+ * @reg_base_addr: Register base address of the IOMMU. The TDX module
+ *		   identifies an IOMMU by it.
+ * @node: NUMA node of the IOMMU, for allocating the TDX module's
+ *	  metadata pages local to it.
+ * @private: Private to the VT-d driver.
+ */
+struct dmar_tdx_params {
+	u64 reg_base_addr;
+	int node;
+	void *private;
+};
+
+int dmar_tdx_get_params(struct pci_dev *pdev, struct dmar_tdx_params *params);
+int dmar_tdx_acquire(const struct dmar_tdx_params *params);
+void dmar_tdx_release(const struct dmar_tdx_params *params);
 
 struct dmar_pci_path {
 	u8 bus;
