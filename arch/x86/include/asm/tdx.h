@@ -181,6 +181,9 @@ static inline u64 tdx_hpa_list_entry(phys_addr_t pa, unsigned int order)
 	return pa | (order & TDX_HPA_LIST_ENTRY_ORDER);
 }
 
+/* TDH.IOMMU.SETUP takes the IQ buffers first, then the metadata pages. */
+#define TDX_IOMMU_SETUP_IQ_NR	2
+
 struct tdx_vp {
 	/* TDVP root page */
 	struct page *tdvpr_page;
@@ -221,6 +224,9 @@ u64 tdh_mem_page_remove(struct tdx_td *td, u64 gpa, enum pg_level level, u64 *ex
 u64 tdh_phymem_cache_wb(bool resume);
 u64 tdh_phymem_page_wbinvd_tdr(struct tdx_td *td);
 u64 tdh_phymem_page_wbinvd_hkid(u64 hkid, kvm_pfn_t pfn);
+u64 tdh_iommu_setup(u64 reg_base, struct tdx_hpa_list *hpa_list,
+		    unsigned int nr_entries, u64 *tdx_iommu_id);
+u64 tdh_iommu_clear(u64 tdx_iommu_id);
 #else
 static inline void tdx_init(void) { }
 static inline u32 tdx_get_nr_guest_keyids(void) { return 0; }
