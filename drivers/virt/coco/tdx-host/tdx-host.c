@@ -4,12 +4,17 @@
  *
  * Copyright (C) 2025 Intel Corporation
  */
+#define pr_fmt(fmt) "tdx-host: " fmt
 
 #include <linux/device/faux.h>
+#include <linux/dmar.h>
 #include <linux/firmware.h>
+#include <linux/list.h>
 #include <linux/module.h>
+#include <linux/mutex.h>
 #include <linux/pci.h>
 #include <linux/pci-tsm.h>
+#include <linux/sizes.h>
 #include <linux/sysfs.h>
 #include <linux/tsm.h>
 
@@ -33,8 +38,211 @@ static struct tdx_tsm_link *to_tdx_tsm_link(struct pci_tsm *tsm)
 	return container_of(tsm, struct tdx_tsm_link, pci.base_tsm);
 }
 
+/* These describe the trusted invalidation queue buffers. */
+#define IQ_BUFFER_PAGES		2
+#define IQ_BUFFER_SIZE		(IQ_BUFFER_PAGES * SZ_4K)
+
+/**
+ * struct tdx_iommu - Host state of an IOMMU in TDX mode
+ * @node: Link in tdx_iommu_list
+ * @params: IOMMU information from the VT-d driver
+ * @tdx_iommu_id: Identifier returned by TDH.IOMMU.SETUP
+ * @mt_pages: Pages handed to the TDX module by TDH.IOMMU.SETUP
+ * @mt_order: Allocation order of @mt_pages
+ */
+struct tdx_iommu {
+	struct list_head node;
+	struct dmar_tdx_params params;
+	u64 tdx_iommu_id;
+	void *mt_pages;
+	unsigned int mt_order;
+};
+
+/* Serializes setup so concurrent connects can't set up an IOMMU twice. */
+static DEFINE_MUTEX(tdx_iommu_lock);
+static LIST_HEAD(tdx_iommu_list);
+
+/* @pages holds the IQ buffers first, followed by the metadata pages. */
+static void populate_mt_param(struct tdx_iommu_mt_param *param, void *pages,
+			      unsigned int nr_mt_pages)
+{
+	phys_addr_t pa = __pa(pages);
+	unsigned int i;
+
+	for (i = 0; i < TDX_IOMMU_MT_IQ_NR; i++, pa += IQ_BUFFER_SIZE)
+		param->iq[i] = pa | IQ_BUFFER_PAGES;
+
+	for (i = 0; i < nr_mt_pages; i++, pa += SZ_4K)
+		param->mt[i] = pa;
+}
+
+static struct tdx_iommu *tdx_iommu_find(u64 reg_base_addr)
+{
+	struct tdx_iommu *tiommu;
+
+	lockdep_assert_held(&tdx_iommu_lock);
+
+	list_for_each_entry(tiommu, &tdx_iommu_list, node)
+		if (tiommu->params.reg_base_addr == reg_base_addr)
+			return tiommu;
+
+	return NULL;
+}
+
+/* Allocate the IOMMU_MT pages and issue TDH.IOMMU.SETUP. */
+static int tdx_iommu_setup(struct tdx_iommu *tiommu)
+{
+	const struct tdx_sys_info *sysinfo = tdx_get_sysinfo();
+	struct dmar_tdx_params *params = &tiommu->params;
+	struct tdx_iommu_mt_param *param;
+	unsigned int nr_mt_pages;
+	unsigned int mt_order;
+	struct page *page;
+	void *mt_pages;
+	int ret;
+	u64 r;
+
+	if (!sysinfo)
+		return -ENXIO;
+
+	nr_mt_pages = sysinfo->tdx_connect.iommu_mt_page_count;
+	if (!nr_mt_pages || nr_mt_pages > TDX_IOMMU_MT_MAX_PAGES)
+		return -EINVAL;
+
+	/* Only read by TDH.IOMMU.SETUP; the TDX module doesn't keep it. */
+	param = kzalloc_obj(*param);
+	if (!param)
+		return -ENOMEM;
+
+	/* IOMMU_MT is only a few pages, so a single block is enough. */
+	mt_order = get_order(TDX_IOMMU_MT_IQ_NR * IQ_BUFFER_SIZE +
+			     nr_mt_pages * SZ_4K);
+	page = alloc_pages_node(params->node, GFP_KERNEL | __GFP_ZERO, mt_order);
+	if (!page) {
+		ret = -ENOMEM;
+		goto free_param;
+	}
+	mt_pages = page_address(page);
+
+	populate_mt_param(param, mt_pages, nr_mt_pages);
+
+	ret = dmar_tdx_acquire(params);
+	if (ret)
+		goto free_pages;
+
+	r = tdh_iommu_setup(params->reg_base_addr, param, &tiommu->tdx_iommu_id);
+	if (r) {
+		dmar_tdx_release(params);
+		pr_err("TDH.IOMMU.SETUP failed, regbase 0x%llx status 0x%llx\n",
+		       params->reg_base_addr, r);
+		ret = -EIO;
+		goto free_pages;
+	}
+
+	tiommu->mt_pages = mt_pages;
+	tiommu->mt_order = mt_order;
+	kfree(param);
+
+	pr_info("Trusted DMA initialized, regbase 0x%llx\n", params->reg_base_addr);
+
+	return 0;
+
+free_pages:
+	free_pages((unsigned long)mt_pages, mt_order);
+free_param:
+	kfree(param);
+	return ret;
+}
+
+/* Issue TDH.IOMMU.CLEAR and release what TDH.IOMMU.SETUP took. */
+static void tdx_iommu_clear(struct tdx_iommu *tiommu)
+{
+	u64 r;
+
+	r = tdh_iommu_clear(tiommu->tdx_iommu_id);
+	if (r) {
+		pr_err("TDH.IOMMU.CLEAR failed, regbase 0x%llx tdx_iommu_id 0x%llx status 0x%llx\n",
+		       tiommu->params.reg_base_addr, tiommu->tdx_iommu_id, r);
+		/* The pages stay with the TDX module. */
+		return;
+	}
+
+	dmar_tdx_release(&tiommu->params);
+	free_pages((unsigned long)tiommu->mt_pages, tiommu->mt_order);
+	tiommu->mt_pages = NULL;
+}
+
+/*
+ * tdx_iommu_enable() - Enable trusted DMA on the IOMMU translating a device
+ * @pdev: PCI device that will use trusted DMA
+ *
+ * The first device behind an IOMMU transitions that IOMMU into TDX mode.
+ * The IOMMU then stays in TDX mode until tdx_iommu_disable_all(), so
+ * that reconnecting devices don't repeat the setup.
+ *
+ * Return: 0 on success and error number on failure.
+ */
+static int tdx_iommu_enable(struct pci_dev *pdev)
+{
+	struct dmar_tdx_params params;
+	struct tdx_iommu *tiommu;
+	int ret;
+
+	ret = dmar_tdx_get_params(pdev, &params);
+	if (ret)
+		return ret;
+
+	guard(mutex)(&tdx_iommu_lock);
+
+	if (tdx_iommu_find(params.reg_base_addr))
+		return 0;
+
+	tiommu = kzalloc_obj(*tiommu);
+	if (!tiommu)
+		return -ENOMEM;
+
+	tiommu->params = params;
+	ret = tdx_iommu_setup(tiommu);
+	if (ret) {
+		kfree(tiommu);
+		return ret;
+	}
+
+	list_add(&tiommu->node, &tdx_iommu_list);
+
+	return 0;
+}
+
+/*
+ * tdx_iommu_disable_all() - Take all IOMMUs out of TDX mode
+ *
+ * Call this only after the TSM is unregistered, so no device can still
+ * be using trusted DMA. If TDH.IOMMU.CLEAR fails for an IOMMU, the TDX
+ * module may still own its IOMMU_MT pages, so they are leaked. The VT-d
+ * driver then keeps the IOMMU acquired and rejects later setup attempts.
+ */
+static void tdx_iommu_disable_all(void)
+{
+	struct tdx_iommu *tiommu, *tmp;
+
+	guard(mutex)(&tdx_iommu_lock);
+
+	list_for_each_entry_safe(tiommu, tmp, &tdx_iommu_list, node) {
+		tdx_iommu_clear(tiommu);
+		list_del(&tiommu->node);
+		kfree(tiommu);
+	}
+}
+
 static int tdx_tsm_link_connect(struct pci_dev *pdev)
 {
+	int ret;
+
+	ret = tdx_iommu_enable(pdev);
+	if (ret)
+		return ret;
+
+	/* Keep IOMMU TDX mode while the TDISP connect flow is incomplete. */
 	return -ENXIO;
 }
 
@@ -122,6 +330,7 @@ static struct pci_tsm_ops tdx_tsm_link_ops = {
 static void unregister_link_tsm(void *link)
 {
 	tsm_unregister(link);
+	tdx_iommu_disable_all();
 }
 
 static bool tdx_supports_tdisp(const struct tdx_sys_info *sysinfo)
