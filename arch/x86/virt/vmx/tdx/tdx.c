@@ -2515,6 +2515,27 @@ struct page *tdx_alloc_control_page(void)
 }
 EXPORT_SYMBOL_FOR_KVM(tdx_alloc_control_page);
 
+/* DEBUG: dump the root page passed to tdh_iommu_setup(). */
+static void tdh_iommu_setup_dump_root(void *root)
+{
+	const unsigned int max = PAGE_SIZE / sizeof(u64);
+	u64 *entries = root;
+	unsigned int i;
+
+	pr_info("DBG tdh_iommu_setup root: va %px pa 0x%llx\n",
+		root, (u64)__pa(root));
+
+	for (i = 0; i < max && entries[i]; i++) {
+		u64 entry = entries[i];
+
+		pr_info("DBG   root[%3u] raw 0x%016llx hpa 0x%llx low 0x%llx%s\n",
+			i, entry, entry & PAGE_MASK, entry & ~PAGE_MASK,
+			i < 2 ? " (IQ buffer)" : " (metadata)");
+	}
+
+	pr_info("DBG tdh_iommu_setup root: %u non-zero entries\n", i);
+}
+
 /*
  * Free a page that was gifted to the TDX module for use as a control
  * page. After this, the page is no longer protected by TDX.
@@ -2567,6 +2588,10 @@ u64 tdh_iommu_setup(u64 reg_base, struct tdx_iommu_mt_param *iommu_mt,
 		.rdx = __pa(iommu_mt),
 	};
 	u64 ret;
+
+	pr_info("DBG tdh_iommu_setup(reg_base=0x%llx, root=%px, tdx_iommu_id=%px)\n",
+		reg_base, iommu_mt, tdx_iommu_id);
+	tdh_iommu_setup_dump_root(iommu_mt);
 
 	/*
 	 * Retry only on TDX_INTERRUPTED_RESUMABLE, which guarantees forward
