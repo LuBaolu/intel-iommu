@@ -242,8 +242,7 @@ static int tdx_tsm_link_connect(struct pci_dev *pdev)
 	if (ret)
 		return ret;
 
-	/* TDISP connect flow isn't complete yet. Leave the IOMMU in TDX mode. */
-	return -ENXIO;
+	return 0;
 }
 
 static void tdx_tsm_link_disconnect(struct pci_dev *pdev)
@@ -342,8 +341,7 @@ static bool tdx_supports_tdisp(const struct tdx_sys_info *sysinfo)
 	if (tdx_supports_dynamic_pamt(sysinfo))
 		return false;
 
-	/* TDISP operations aren't implemented yet. */
-	return false;
+	return true;
 }
 
 static void tdx_tdisp_init(struct device *dev)
