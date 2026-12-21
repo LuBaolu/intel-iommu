@@ -4461,6 +4461,13 @@ int intel_iommu_tdx_acquire(const struct intel_iommu_tdx_params *params)
 	if (ret)
 		return ret;
 
+	/*
+	 * Perf issues enhanced commands from callbacks that can't fail, and
+	 * TDX mode blocks them.
+	 */
+	iommu_pmu_unregister(iommu);
+	free_iommu_pmu(iommu);
+
 	iommu_tdx_set_acquired(iommu, true);
 
 	return 0;
@@ -4484,6 +4491,10 @@ void intel_iommu_tdx_release(const struct intel_iommu_tdx_params *params)
 
 	iommu_tdx_set_acquired(iommu, false);
 	iommu_tdx_unreserve_did(iommu);
+
+	/* Restore the PMU removed by intel_iommu_tdx_acquire(). */
+	if (!alloc_iommu_pmu(iommu))
+		iommu_pmu_register(iommu);
 }
 EXPORT_SYMBOL_FOR_MODULES(intel_iommu_tdx_release, "tdx-host");
 
