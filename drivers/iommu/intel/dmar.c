@@ -912,6 +912,12 @@ dmar_validate_one_drhd(struct acpi_dmar_header *entry, void *arg)
 		return -EINVAL;
 	}
 
+	if (arg && ecap_tdxcs(ecap)) {
+		pr_info("DRHD %llx: hotplug IOMMU with TDXC capability is not supported\n",
+			drhd->address);
+		return -EOPNOTSUPP;
+	}
+
 	return 0;
 }
 
@@ -2336,6 +2342,10 @@ static int dmar_hp_remove_drhd(struct acpi_dmar_header *header, void *arg)
 	dmaru = dmar_find_dmaru((struct acpi_dmar_hardware_unit *)header);
 	if (!dmaru)
 		return 0;
+
+	/* Only hot-added units can be removed, and TDXCS hot-add is rejected. */
+	if (WARN_ON(ecap_tdxcs(dmaru->iommu->ecap)))
+		return -EOPNOTSUPP;
 
 	/*
 	 * All PCI devices managed by this unit should have been destroyed.
