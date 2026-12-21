@@ -1966,6 +1966,11 @@ static int iommu_suspend(void *data)
 	struct intel_iommu *iommu = NULL;
 	unsigned long flag;
 
+	/* Acquired IOMMUs are in TDX mode, and TDX fails S3 anyway. */
+	for_each_active_iommu(iommu, drhd)
+		if (iommu->tdx_acquired)
+			return -EBUSY;
+
 	iommu_flush_all();
 
 	for_each_active_iommu(iommu, drhd) {
