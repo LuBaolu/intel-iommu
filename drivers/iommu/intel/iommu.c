@@ -4453,6 +4453,10 @@ int intel_iommu_tdx_acquire(const struct intel_iommu_tdx_params *params)
 	if (!(iommu->gcmd & DMA_GCMD_TE) || !iommu->qi || !sm_supported(iommu))
 		return -EINVAL;
 
+	/* WBF is incompatible with TDX mode; only old hardware needs it. */
+	if (rwbf_required(iommu))
+		return -EOPNOTSUPP;
+
 	ret = iommu_tdx_reserve_did(iommu);
 	if (ret)
 		return ret;
