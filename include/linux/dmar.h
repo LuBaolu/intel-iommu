@@ -199,6 +199,44 @@ static inline void detect_intel_iommu(void)
 
 #endif /* CONFIG_DMAR_TABLE */
 
+/*
+ * struct intel_iommu_tdx_params - IOMMU information for driving TDH.IOMMU.*
+ * @reg_base_addr: Register base address of the IOMMU. The TDX module
+ *		   identifies an IOMMU by it.
+ * @node: NUMA node of the IOMMU, for allocating the TDX module's
+ *	  metadata pages local to it.
+ * @private: Private to the intel-iommu driver.
+ */
+struct intel_iommu_tdx_params {
+	u64 reg_base_addr;
+	int node;
+	void *private;
+};
+
+#ifdef CONFIG_INTEL_IOMMU
+int intel_iommu_tdx_get_params(struct pci_dev *pdev,
+			       struct intel_iommu_tdx_params *params);
+int intel_iommu_tdx_acquire(const struct intel_iommu_tdx_params *params);
+void intel_iommu_tdx_release(const struct intel_iommu_tdx_params *params);
+#else
+static inline int intel_iommu_tdx_get_params(struct pci_dev *pdev,
+					     struct intel_iommu_tdx_params *params)
+{
+	return -EOPNOTSUPP;
+}
+
+static inline int
+intel_iommu_tdx_acquire(const struct intel_iommu_tdx_params *params)
+{
+	return -EOPNOTSUPP;
+}
+
+static inline void
+intel_iommu_tdx_release(const struct intel_iommu_tdx_params *params)
+{
+}
+#endif /* CONFIG_INTEL_IOMMU */
+
 struct irte {
 	union {
 		struct {

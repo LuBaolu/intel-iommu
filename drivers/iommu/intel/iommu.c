@@ -4367,4 +4367,90 @@ err:
 	return ret;
 }
 
+static void iommu_tdx_set_acquired(struct intel_iommu *iommu, bool acquired)
+{
+	guard(raw_spinlock_irqsave)(&iommu->register_lock);
+	iommu->tdx_acquired = acquired;
+}
+
+/*
+ * intel_iommu_tdx_get_params() - Get the IOMMU information for a device
+ * @pdev: PCI device that will use trusted DMA
+ * @params: Filled in on success
+ *
+ * Look up the IOMMU that translates @pdev and return what tdx-host needs
+ * to issue TDH.IOMMU.SETUP and TDH.IOMMU.CLEAR on it. This only reads
+ * information and doesn't change any state. Devices behind the same
+ * IOMMU get the same @params->reg_base_addr.
+ *
+ * Return 0 on success and error code on failure.
+ */
+int intel_iommu_tdx_get_params(struct pci_dev *pdev,
+			       struct intel_iommu_tdx_params *params)
+{
+	struct intel_iommu *iommu;
+
+	if (!intel_iommu_enabled)
+		return -EOPNOTSUPP;
+
+	iommu = device_lookup_iommu(&pdev->dev, NULL, NULL);
+	if (!iommu)
+		return -ENODEV;
+
+	if (!ecap_tdxcs(iommu->ecap))
+		return -EOPNOTSUPP;
+
+	params->reg_base_addr = iommu->reg_phys;
+	params->node = iommu->node;
+	params->private = iommu;
+
+	return 0;
+}
+EXPORT_SYMBOL_FOR_MODULES(intel_iommu_tdx_get_params, "tdx-host");
+
+/*
+ * intel_iommu_tdx_acquire() - Acquire an IOMMU for TDX mode
+ * @params: Parameters returned by intel_iommu_tdx_get_params() for the IOMMU
+ *
+ * Call this right before issuing TDH.IOMMU.SETUP to put the IOMMU into
+ * the TDX mode.
+ *
+ * Return: 0 on success and error code on failure.
+ */
+int intel_iommu_tdx_acquire(const struct intel_iommu_tdx_params *params)
+{
+	struct intel_iommu *iommu = params->private;
+
+	guard(mutex)(&iommu->tdx_lock);
+	if (iommu->tdx_acquired)
+		return -EBUSY;
+
+	if (!(iommu->gcmd & DMA_GCMD_TE) || !iommu->qi || !sm_supported(iommu))
+		return -EINVAL;
+
+	iommu_tdx_set_acquired(iommu, true);
+
+	return 0;
+}
+EXPORT_SYMBOL_FOR_MODULES(intel_iommu_tdx_acquire, "tdx-host");
+
+/*
+ * intel_iommu_tdx_release() - Release an IOMMU acquired for TDX mode
+ * @params: Parameters passed to intel_iommu_tdx_acquire()
+ *
+ * Call this right after issuing TDH.IOMMU.CLEAR to move the IOMMU out
+ * of TDX mode.
+ */
+void intel_iommu_tdx_release(const struct intel_iommu_tdx_params *params)
+{
+	struct intel_iommu *iommu = params->private;
+
+	guard(mutex)(&iommu->tdx_lock);
+	if (WARN_ON(!iommu->tdx_acquired))
+		return;
+
+	iommu_tdx_set_acquired(iommu, false);
+}
+EXPORT_SYMBOL_FOR_MODULES(intel_iommu_tdx_release, "tdx-host");
+
 MODULE_IMPORT_NS("GENERIC_PT_IOMMU");
