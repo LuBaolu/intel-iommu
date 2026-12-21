@@ -1116,7 +1116,7 @@ static void copied_context_tear_down(struct intel_iommu *iommu,
 	context_clear_present(context);
 	__iommu_flush_cache(iommu, context, sizeof(*context));
 
-	if (did_old < iommu->max_domain_id) {
+	if (did_old < READ_ONCE(iommu->max_domain_id)) {
 		iommu->flush.flush_context(iommu, did_old,
 					   PCI_DEVID(bus, devfn),
 					   DMA_CCMD_MASK_NOBIT,
@@ -2563,7 +2563,7 @@ static ssize_t domains_supported_show(struct device *dev,
 				      struct device_attribute *attr, char *buf)
 {
 	struct intel_iommu *iommu = dev_to_intel_iommu(dev);
-	return sysfs_emit(buf, "%ld\n", iommu->max_domain_id);
+	return sysfs_emit(buf, "%ld\n", READ_ONCE(iommu->max_domain_id));
 }
 static DEVICE_ATTR_RO(domains_supported);
 
@@ -2571,10 +2571,11 @@ static ssize_t domains_used_show(struct device *dev,
 				 struct device_attribute *attr, char *buf)
 {
 	struct intel_iommu *iommu = dev_to_intel_iommu(dev);
+	unsigned long max_did = READ_ONCE(iommu->max_domain_id);
 	unsigned int count = 0;
 	int id;
 
-	for (id = 0; id < iommu->max_domain_id; id++)
+	for (id = 0; id < max_did; id++)
 		if (ida_exists(&iommu->domain_ida, id))
 			count++;
 
@@ -4367,6 +4368,29 @@ err:
 	return ret;
 }
 
+/*
+ * When the IOMMU runs in TDX mode, the TDX module owns the MSB-tagged
+ * half of the domain ID space. Confine the host to the lower half,
+ * failing if any upper-half DID is already in use.
+ */
+static int iommu_tdx_reserve_did(struct intel_iommu *iommu)
+{
+	unsigned long ndoms = cap_ndoms(iommu->cap);
+
+	guard(mutex)(&iommu->did_lock);
+	if (ida_find_first_range(&iommu->domain_ida, ndoms >> 1, ndoms - 1) >= 0)
+		return -EBUSY;
+
+	WRITE_ONCE(iommu->max_domain_id, ndoms >> 1);
+	return 0;
+}
+
+static void iommu_tdx_unreserve_did(struct intel_iommu *iommu)
+{
+	guard(mutex)(&iommu->did_lock);
+	WRITE_ONCE(iommu->max_domain_id, cap_ndoms(iommu->cap));
+}
+
 static void iommu_tdx_set_acquired(struct intel_iommu *iommu, bool acquired)
 {
 	guard(raw_spinlock_irqsave)(&iommu->register_lock);
@@ -4420,6 +4444,7 @@ EXPORT_SYMBOL_FOR_MODULES(intel_iommu_tdx_get_params, "tdx-host");
 int intel_iommu_tdx_acquire(const struct intel_iommu_tdx_params *params)
 {
 	struct intel_iommu *iommu = params->private;
+	int ret;
 
 	guard(mutex)(&iommu->tdx_lock);
 	if (iommu->tdx_acquired)
@@ -4427,6 +4452,10 @@ int intel_iommu_tdx_acquire(const struct intel_iommu_tdx_params *params)
 
 	if (!(iommu->gcmd & DMA_GCMD_TE) || !iommu->qi || !sm_supported(iommu))
 		return -EINVAL;
+
+	ret = iommu_tdx_reserve_did(iommu);
+	if (ret)
+		return ret;
 
 	iommu_tdx_set_acquired(iommu, true);
 
@@ -4450,6 +4479,7 @@ void intel_iommu_tdx_release(const struct intel_iommu_tdx_params *params)
 		return;
 
 	iommu_tdx_set_acquired(iommu, false);
+	iommu_tdx_unreserve_did(iommu);
 }
 EXPORT_SYMBOL_FOR_MODULES(intel_iommu_tdx_release, "tdx-host");
 
