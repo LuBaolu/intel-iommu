@@ -162,6 +162,25 @@ struct tdx_td {
 	int tdcx_nr_pages;
 };
 
+#define TDX_HPA_LIST_MAX_NR_PAGES	(PAGE_SIZE / sizeof(u64))
+#define TDX_HPA_LIST_ENTRY_ORDER	GENMASK_U64(4, 0)
+
+/*
+ * TDX module in-memory ABI to specify the memory being added to the TDX
+ * module. An array of HPAs, each element points to a naturally aligned
+ * chunk of 2^order 4K pages, with the order in the low bits.
+ */
+struct tdx_hpa_list {
+	u64 phys[TDX_HPA_LIST_MAX_NR_PAGES];
+};
+
+static_assert(sizeof(struct tdx_hpa_list) == PAGE_SIZE);
+
+static inline u64 tdx_hpa_list_entry(phys_addr_t pa, unsigned int order)
+{
+	return pa | (order & TDX_HPA_LIST_ENTRY_ORDER);
+}
+
 struct tdx_vp {
 	/* TDVP root page */
 	struct page *tdvpr_page;

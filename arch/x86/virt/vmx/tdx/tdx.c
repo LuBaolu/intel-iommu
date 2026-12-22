@@ -1218,28 +1218,16 @@ static __init int init_tdmrs(struct tdmr_info_list *tdmr_list)
 	return 0;
 }
 
-#define TDX_HPA_LIST_MAX_NR_PAGES	(PAGE_SIZE / sizeof(u64))
-
-/*
- * TDX module in-memory ABI to specify the memory being added to the TDX
- * module. An array of HPAs, each element points to a 4K page.
- */
-struct tdx_hpa_list {
-	u64 phys[TDX_HPA_LIST_MAX_NR_PAGES];
-};
-
-static_assert(sizeof(struct tdx_hpa_list) == PAGE_SIZE);
-
 #define HPA_LIST_INFO_FIRST_ENTRY	GENMASK_U64(11, 3)
 #define HPA_LIST_INFO_PFN		GENMASK_U64(51, 12)
 #define HPA_LIST_INFO_LAST_ENTRY	GENMASK_U64(63, 55)
 
-static __init u64 to_hpa_list_info(struct tdx_hpa_list *hpa_list,
-				   unsigned int nr_pages)
+static u64 to_hpa_list_info(struct tdx_hpa_list *hpa_list,
+			    unsigned int nr_entries)
 {
 	return FIELD_PREP(HPA_LIST_INFO_FIRST_ENTRY, 0) |
 	       FIELD_PREP(HPA_LIST_INFO_PFN, PFN_DOWN(__pa(hpa_list))) |
-	       FIELD_PREP(HPA_LIST_INFO_LAST_ENTRY, nr_pages - 1);
+	       FIELD_PREP(HPA_LIST_INFO_LAST_ENTRY, nr_entries - 1);
 }
 
 static __init int tdx_ext_mem_add(struct tdx_hpa_list *hpa_list,
@@ -1327,7 +1315,8 @@ static __init int tdx_ext_mem_setup(void)
 		unsigned int i;
 
 		for (i = 0; i < chunk_pages; i++)
-			hpa_list->phys[i] = page_to_phys(chunk + i);
+			hpa_list->phys[i] =
+				tdx_hpa_list_entry(page_to_phys(chunk + i), 0);
 
 		ret = tdx_ext_mem_add(hpa_list, chunk_pages);
 		if (ret) {
